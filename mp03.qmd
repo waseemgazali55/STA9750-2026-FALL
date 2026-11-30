@@ -1,5 +1,501 @@
 ---
-title: "Mini-Project Placeholder"
+title: "Mini-Project #03: Where My People At?"
+author: "Waseem Gazali"
+format:
+  html:
+    code-fold: true
+execute:
+  message: false
+  warning: false
 ---
 
-This is a placeholder for STA9750 Mini-Project 3. Check back soon for more!
+```{r}
+#| label: setup
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(httr2)
+library(gt)
+library(scales)
+library(ggiraph)
+```
+
+## Introduction
+
+As a freelance travel writer for *Welcomed by the New Colossus: An Atlas of American Communities*, I was asked to write the entry on Chinese Americans. The Atlas takes its title from Emma Lazarus's poem "The New Colossus," which sits on the Statue of Liberty and welcomes immigrants to the country. There are about 5.5 million Chinese Americans nationwide, and this report looks at two things: where they live in New York City and where they cluster across the rest of the US. The analysis uses the ACS 2020–2024 5-year estimates, the NYC 2020 Neighborhood Tabulation Areas, and NYC PLUTO. The report walks through the data import, answers 10 exploratory questions, and ends with the Atlas entry.
+
+## Data Acquisition
+
+```{r}
+#| label: task1-2-acs
+dir.create("data/mp03", recursive = TRUE, showWarnings = FALSE)
+
+BROWSER_UA <- "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0"
+
+census_get <- function(geo_for, geo_in = NULL, attempts = 15) {
+  for (i in seq_len(attempts)) {
+    resp <- request("https://api.census.gov/data/2024/acs/acs5") |>
+      req_url_query(get = "NAME,B01003_001E,B02018_002E",
+                    `for` = geo_for,
+                    `in` = geo_in,
+                    key = Sys.getenv("CENSUS_API_KEY")) |>
+      req_headers(`User-Agent` = BROWSER_UA) |>
+      req_error(is_error = \(r) FALSE) |>
+      req_perform()
+    if (str_detect(resp_content_type(resp), "json")) break
+    message("Census request rejected, retrying (", i, "/", attempts, ")")
+    Sys.sleep(4)
+  }
+  if (!str_detect(resp_content_type(resp), "json")) {
+    stop("Census API kept rejecting the request. Try again in a few minutes.")
+  }
+  res <- resp_body_json(resp, simplifyVector = TRUE)
+  as_tibble(res[-1, , drop = FALSE], .name_repair = ~ res[1, ]) |>
+    mutate(total = as.numeric(B01003_001E),
+           chinese = as.numeric(B02018_002E)) |>
+    select(-B01003_001E, -B02018_002E)
+}
+
+load_cbsa <- function() {
+  f <- "data/mp03/cbsa_chinese.csv"
+  if (!file.exists(f)) {
+    census_get("metropolitan statistical area/micropolitan statistical area:*") |>
+      rename(GEOID = `metropolitan statistical area/micropolitan statistical area`) |>
+      write_csv(f)
+  }
+  read_csv(f, show_col_types = FALSE, col_types = cols(GEOID = col_character()))
+}
+
+load_nyc_tracts <- function() {
+  f <- "data/mp03/nyc_tracts_chinese.shp"
+  if (!file.exists(f)) {
+    nyc_counties <- c("005", "047", "061", "081", "085")
+    acs <- census_get("tract:*",
+                      paste0("state:36 county:", paste(nyc_counties, collapse = ","))) |>
+      mutate(GEOID = paste0(state, county, tract)) |>
+      select(GEOID, NAME, total, chinese)
+    tigris::tracts(state = "NY", county = nyc_counties, year = 2024, cb = TRUE) |>
+      select(GEOID, geometry) |>
+      inner_join(acs, by = "GEOID") |>
+      st_write(f, quiet = TRUE)
+  }
+  st_read(f, quiet = TRUE)
+}
+
+CBSA_DATA  <- load_cbsa()
+NYC_TRACTS <- load_nyc_tracts()
+```
+
+```{r}
+#| label: task3-nta
+load_nyc_nta <- function() {
+  dir <- "data/mp03"
+  zip_file <- file.path(dir, "nyc_nta_2020.zip")
+  shp_dir  <- file.path(dir, "nyc_nta_2020")
+  if (!file.exists(zip_file)) {
+    request("https://data.cityofnewyork.us/api/geospatial/9nt8-h7nd") |>
+      req_url_query(method = "export", format = "Shapefile") |>
+      req_headers(`User-Agent` = BROWSER_UA) |>
+      req_retry(max_tries = 3) |>
+      req_perform(path = zip_file)
+  }
+  if (!dir.exists(shp_dir)) unzip(zip_file, exdir = shp_dir)
+  list.files(shp_dir, pattern = "\\.shp$", full.names = TRUE)[1] |>
+    st_read(quiet = TRUE) |>
+    select(any_of(c("nta2020", "ntaname", "boroname", "ntatype")))
+}
+
+NYC_NTA <- load_nyc_nta()
+```
+
+```{r}
+#| label: task4-tract-to-nta
+NYC_TRACTS <- st_transform(NYC_TRACTS, st_crs(NYC_NTA))
+
+TRACT_NTA <- NYC_TRACTS |>
+  st_join(NYC_NTA, join = st_intersects, largest = TRUE)
+
+NTA_POP <- TRACT_NTA |>
+  st_drop_geometry() |>
+  group_by(nta2020) |>
+  summarize(total = sum(total, na.rm = TRUE),
+            chinese = sum(chinese, na.rm = TRUE),
+            .groups = "drop")
+
+NYC_NTA_POP <- NYC_NTA |>
+  left_join(NTA_POP, by = "nta2020") |>
+  mutate(pct_chinese = chinese / total)
+```
+
+```{r}
+#| label: task5-pluto
+load_pluto <- function() {
+  f <- "data/mp03/pluto.csv"
+  if (!file.exists(f)) {
+    page_size <- 50000
+    offset <- 0
+    pages <- list()
+    repeat {
+      page <- request("https://data.cityofnewyork.us/resource/64uk-42ks.csv") |>
+        req_url_query(
+          `$select` = "bbl,borough,bct2020,unitsres,resarea,officearea,comarea,bldgarea,numfloors,landuse,latitude,longitude",
+          `$order`  = "bbl",
+          `$limit`  = page_size,
+          `$offset` = offset
+        ) |>
+        req_headers(`User-Agent` = BROWSER_UA) |>
+        req_retry(max_tries = 3) |>
+        req_perform() |>
+        resp_body_string() |>
+        I() |>
+        read_csv(show_col_types = FALSE, col_types = cols(.default = col_character()))
+      pages[[length(pages) + 1]] <- page
+      if (nrow(page) < page_size) break
+      offset <- offset + page_size
+    }
+    bind_rows(pages) |> write_csv(f)
+  }
+  read_csv(f, show_col_types = FALSE,
+           col_types = cols(bbl = col_character(), bct2020 = col_character()))
+}
+
+PLUTO <- load_pluto()
+```
+
+From the Census ACS, I pulled total population (B01003_001) and Chinese, except Taiwanese, alone or in any combination (B02018_002). "Alone or in any combination" means multiracial Chinese Americans are included in the count. The data covers 935 metro and micro areas and 2,324 NYC census tracts, and it is saved to CSV and shapefile so it only downloads once. The Census API rejected the key at random, so the code retries until a request succeeds.
+
+The 262 NTAs are neighborhoods defined by NYC City Planning. They were downloaded as a zip file, unzipped, and read in with sf. Census and city boundaries don't line up perfectly, so each tract was assigned to the neighborhood it overlaps the most (`largest = TRUE`).
+
+PLUTO is NYC's tax lot and building database. It was pulled in pages of 50,000 rows for a total of `r comma(nrow(PLUTO))` lots, and 857,210 of those were matched to a tract.
+
+```{r}
+#| label: eda-prep
+BORO_COUNTY <- c("1" = "061", "2" = "005", "3" = "047", "4" = "081", "5" = "085")
+
+PLUTO_GEO <- PLUTO |>
+  filter(!is.na(bct2020), str_length(bct2020) == 7) |>
+  mutate(GEOID = paste0("36", BORO_COUNTY[str_sub(bct2020, 1, 1)], str_sub(bct2020, 2, 7)))
+
+TRACT_LOOKUP <- TRACT_NTA |>
+  st_drop_geometry() |>
+  select(GEOID, NAME, nta2020, ntaname, boroname, total, chinese)
+
+PLUTO_TRACT <- PLUTO_GEO |>
+  group_by(GEOID) |>
+  summarize(office_area = sum(coalesce(officearea, 0)),
+            res_units   = sum(coalesce(unitsres, 0)),
+            res_area    = sum(coalesce(resarea, 0)),
+            com_area    = sum(coalesce(comarea, 0)),
+            bldg_area   = sum(coalesce(bldgarea, 0)),
+            .groups = "drop")
+
+TRACT_FULL <- TRACT_LOOKUP |>
+  left_join(PLUTO_TRACT, by = "GEOID")
+
+census_raw <- function(vars, geo_for, geo_in = NULL, attempts = 15) {
+  for (i in seq_len(attempts)) {
+    resp <- request("https://api.census.gov/data/2024/acs/acs5") |>
+      req_url_query(get = paste(c("NAME", vars), collapse = ","),
+                    `for` = geo_for, `in` = geo_in,
+                    key = Sys.getenv("CENSUS_API_KEY")) |>
+      req_headers(`User-Agent` = BROWSER_UA) |>
+      req_error(is_error = \(r) FALSE) |>
+      req_perform()
+    if (str_detect(resp_content_type(resp), "json")) break
+    Sys.sleep(4)
+  }
+  res <- resp_body_json(resp, simplifyVector = TRUE)
+  as_tibble(res[-1, , drop = FALSE], .name_repair = ~ res[1, ]) |>
+    mutate(across(all_of(vars), as.numeric))
+}
+```
+
+## Q1. Which NYC census tract has the most office floor area?
+
+```{r}
+#| label: eda-q1-office
+TOP_OFFICE <- TRACT_FULL |>
+  slice_max(office_area, n = 1)
+```
+
+The tract with the most office floor area is `r TOP_OFFICE$NAME` in `r TOP_OFFICE$ntaname`, with `r comma(TOP_OFFICE$office_area)` square feet of office space (lots with missing office area were treated as 0).
+
+## Q2. Which NYC neighborhood has the most residential units?
+
+The neighborhood with the most residential units is Upper East Side–Lenox Hill–Roosevelt Island with 60,305 units.
+
+```{r}
+#| label: eda-q2-units
+TRACT_FULL |>
+  group_by(ntaname, boroname) |>
+  summarize(res_units = sum(res_units, na.rm = TRUE), .groups = "drop") |>
+  slice_max(res_units, n = 5) |>
+  gt() |>
+  tab_header(title = "NYC Neighborhoods with the Most Housing",
+             subtitle = "Total residential units by Neighborhood Tabulation Area") |>
+  cols_label(ntaname = "Neighborhood", boroname = "Borough",
+             res_units = "Residential Units") |>
+  fmt_number(res_units, decimals = 0) |>
+  tab_source_note("Source: NYC PLUTO; NYC 2020 NTAs")
+```
+
+All five neighborhoods in the top five are in Manhattan, and four of them are on the Upper East Side or Upper West Side. These are large neighborhoods packed with high-rise apartment buildings.
+
+## Q3. Which census tract has the highest population density by residential square footage, and does the answer change when measured per residential unit?
+
+```{r}
+#| label: eda-q3-density
+DENSITY <- TRACT_FULL |>
+  filter(total >= 500, res_area > 0, res_units > 0) |>
+  mutate(pop_per_1k_sqft = total / res_area * 1000,
+         pop_per_unit    = total / res_units)
+
+TOP_SQFT <- DENSITY |> slice_max(pop_per_1k_sqft, n = 1)
+TOP_UNIT <- DENSITY |> slice_max(pop_per_unit, n = 1)
+
+DENSITY |>
+  slice_max(pop_per_1k_sqft, n = 5) |>
+  select(ntaname, boroname, total, pop_per_1k_sqft, pop_per_unit) |>
+  gt() |>
+  tab_header(title = "NYC's Most Crowded Census Tracts",
+             subtitle = "Residents per 1,000 sq ft of residential space (tracts with 500+ residents)") |>
+  cols_label(ntaname = "Neighborhood", boroname = "Borough", total = "Population",
+             pop_per_1k_sqft = "Residents per 1,000 sq ft",
+             pop_per_unit = "Residents per Unit") |>
+  fmt_number(total, decimals = 0) |>
+  fmt_number(c(pop_per_1k_sqft, pop_per_unit), decimals = 2) |>
+  tab_source_note("Source: ACS 2020-2024 5-year estimates; NYC PLUTO")
+```
+
+Looking at tracts with at least 500 residents, the densest tract by residential square footage is in `r TOP_SQFT$ntaname`, with `r number(TOP_SQFT$pop_per_1k_sqft, 0.01)` residents per 1,000 square feet of residential space. The same tract also wins per residential unit at `r number(TOP_UNIT$pop_per_unit, 0.01)` residents per unit, which is not realistic since the NYC average is about 2.5 people per household. This likely means PLUTO records very few residential units in the tract while the ACS counts many residents, which could come from group quarters, a tract boundary mismatch, or units missing in PLUTO. So the answer does not change, but the per-unit figure shows a quirk in the data.
+
+## Q4. Which five metro areas outside NYC have the largest share of Chinese Americans?
+
+Looking at metros with at least 250,000 residents, all five of the top areas are on the West Coast or in Hawaii.
+
+```{r}
+#| label: eda-q4-metros
+TOP_METROS <- CBSA_DATA |>
+  filter(GEOID != "35620", total >= 250000) |>
+  mutate(pct_chinese = chinese / total) |>
+  slice_max(pct_chinese, n = 5)
+
+TOP_METROS |>
+  select(NAME, total, chinese, pct_chinese) |>
+  gt() |>
+  tab_header(title = "Metro Areas with the Highest Share of Chinese Americans",
+             subtitle = "Excluding the New York metro; metros with 250,000+ residents") |>
+  cols_label(NAME = "Metro Area", total = "Population",
+             chinese = "Chinese Americans", pct_chinese = "Share") |>
+  fmt_number(c(total, chinese), decimals = 0) |>
+  fmt_percent(pct_chinese, decimals = 1) |>
+  tab_source_note("Source: ACS 2020-2024 5-year estimates, table B02018")
+```
+
+Urban Honolulu leads at 17.3%, followed by San Jose (12.7%) and San Francisco (12.5%), with Los Angeles (5.2%) and Seattle (4.8%) further behind.
+
+## Q5. What is the ancestry makeup of a large non-NYC metro from the previous list?
+
+I picked Los Angeles–Long Beach–Anaheim since it is the largest metro in the top five.
+
+```{r}
+#| label: eda-q5-city
+BIG_CITY <- TOP_METROS |> slice_max(total, n = 1)
+
+load_city_race <- function(geoid) {
+  f <- "data/mp03/city_race.csv"
+  if (!file.exists(f)) {
+    census_raw(paste0("B02001_00", 1:8, "E"),
+               paste0("metropolitan statistical area/micropolitan statistical area:", geoid)) |>
+      write_csv(f)
+  }
+  read_csv(f, show_col_types = FALSE)
+}
+
+CITY_RACE <- load_city_race(BIG_CITY$GEOID) |>
+  pivot_longer(starts_with("B02001"), names_to = "var", values_to = "people") |>
+  filter(var != "B02001_001E") |>
+  mutate(group = recode_values(var,
+           "B02001_002E" ~ "White",
+           "B02001_003E" ~ "Black",
+           "B02001_004E" ~ "American Indian / Alaska Native",
+           "B02001_005E" ~ "Asian",
+           "B02001_006E" ~ "Native Hawaiian / Pacific Islander",
+           "B02001_007E" ~ "Some Other Race",
+           "B02001_008E" ~ "Two or More Races"),
+         share = people / sum(people)) |>
+  arrange(desc(share))
+
+CITY_RACE |>
+  select(group, people, share) |>
+  gt() |>
+  tab_header(title = paste("Racial Makeup of", BIG_CITY$NAME),
+             subtitle = "Share of residents by race (alone)") |>
+  cols_label(group = "Group", people = "Residents", share = "Share") |>
+  fmt_number(people, decimals = 0) |>
+  fmt_percent(share, decimals = 1) |>
+  tab_source_note("Source: ACS 2020-2024 5-year estimates, table B02001")
+```
+
+No single group is a majority. White residents make up 33.7%, Some Other Race 22.2%, Two or More Races 19.4%, Asian 16.9% and Black 6.2%, with American Indian/Alaska Native (1.3%) and Native Hawaiian/Pacific Islander (0.2%) making up the rest. Some Other Race is high because many Hispanic residents choose it, since the Census asks about Hispanic origin as a separate question. The Asian share is also more than double the US share of about 7%.
+
+## Q6. What share of all Chinese Americans live in the New York metro, and what share live in the other top metros?
+
+```{r}
+#| label: eda-q6-us-share
+load_us_chinese <- function() {
+  f <- "data/mp03/us_chinese.csv"
+  if (!file.exists(f)) {
+    census_raw("B02018_002E", "us:1") |> write_csv(f)
+  }
+  read_csv(f, show_col_types = FALSE)
+}
+
+US_CHINESE <- load_us_chinese()$B02018_002E
+NY_METRO_SHARE <- CBSA_DATA |> filter(GEOID == "35620") |> pull(chinese) / US_CHINESE
+TOP_METROS_SHARE <- sum(TOP_METROS$chinese) / US_CHINESE
+```
+
+Out of `r comma(US_CHINESE)` Chinese Americans in the US, `r percent(NY_METRO_SHARE, 0.1)` live in the New York metro, which is the single largest concentration in the country. The NY metro includes North Jersey and Long Island, not just the five boroughs. The top five other metros combined hold `r percent(TOP_METROS_SHARE, 0.1)`, so about half of all Chinese Americans live in just six metro areas.
+
+## Q7. Is the relationship between population and housing across NYC tracts roughly linear, or more complex?
+
+```{r}
+#| label: eda-q7-scatter
+P_SCATTER <- TRACT_FULL |>
+  filter(total > 0, res_units > 0) |>
+  ggplot(aes(x = res_units, y = total)) +
+  geom_point_interactive(aes(tooltip = paste0(ntaname, "\nResidents: ", comma(total),
+                                              "\nUnits: ", comma(res_units)),
+                             data_id = GEOID),
+                         alpha = 0.3, color = "steelblue") +
+  geom_smooth(method = "lm", color = "darkred", se = FALSE) +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Population vs. Housing Across NYC Census Tracts",
+       subtitle = "Each point is one census tract; red line is a linear fit (hover for details)",
+       x = "Residential Units", y = "Residents",
+       caption = "Source: ACS 2020-2024 5-year estimates; NYC PLUTO") +
+  theme_minimal(base_size = 13)
+
+girafe(ggobj = P_SCATTER)
+```
+
+There is a clear positive relationship: tracts with more housing units have more people. However, the spread gets wider as units increase, creating a fan shape, so the relationship is roughly linear but noisy. Tracts above the line are more crowded, with more people per unit from larger families or older housing, while tracts below the line have many units but fewer residents. This means housing is a good predictor of population, but not a perfect one.
+
+## Q8. Which NYC neighborhoods have the tallest buildings?
+
+Using average floors per building from PLUTO's `numfloors` field, and only neighborhoods with at least 50 buildings, Financial District–Battery Park City has the tallest buildings at 16.3 floors on average across 579 buildings.
+
+```{r}
+#| label: eda-q8-height
+PLUTO_GEO |>
+  inner_join(TRACT_LOOKUP |> select(GEOID, ntaname, boroname), by = "GEOID") |>
+  group_by(ntaname, boroname) |>
+  summarize(avg_floors = mean(numfloors, na.rm = TRUE),
+            buildings = n(), .groups = "drop") |>
+  filter(buildings >= 50) |>
+  slice_max(avg_floors, n = 5) |>
+  gt() |>
+  tab_header(title = "NYC's Tallest Neighborhoods",
+             subtitle = "Average floors per building (NTAs with 50+ buildings)") |>
+  cols_label(ntaname = "Neighborhood", boroname = "Borough",
+             avg_floors = "Avg. Floors", buildings = "Buildings") |>
+  fmt_number(avg_floors, decimals = 1) |>
+  fmt_number(buildings, decimals = 0) |>
+  tab_source_note("Source: NYC PLUTO")
+```
+
+All five neighborhoods are in Manhattan, with Midtown–Times Square close behind at 15.2 floors, since that is where zoning allows buildings to go the highest. Financial District–Battery Park City also had the tract with the most office space in Q1, so the same area leads in both office space and building height.
+
+## Q9. How does population density vary across NYC?
+
+```{r}
+#| label: eda-q9-density-map
+NYC_NTA_POP |>
+  mutate(area_sqmi = as.numeric(st_area(geometry)) / 2589988,
+         density = total / area_sqmi) |>
+  ggplot() +
+  geom_sf(aes(fill = density), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(labels = comma, name = "Residents\nper sq mi") +
+  labs(title = "Population Density Across NYC Neighborhoods",
+       caption = "Source: ACS 2020-2024 5-year estimates; NYC 2020 NTAs") +
+  theme_void(base_size = 13)
+```
+
+The map shows residents per square mile in each neighborhood. The densest areas (bright) are in Manhattan, especially the Upper East Side, Upper West Side and Harlem, along with parts of the Bronx and central Brooklyn. The least dense areas (dark) are Staten Island, eastern Queens and southeast Brooklyn, where single-family homes are common.
+
+## Q10. How many New Yorkers live in areas that could be described as primarily commercial?
+
+```{r}
+#| label: eda-q10-commercial
+COMMERCIAL <- TRACT_FULL |>
+  filter(com_area > res_area)
+COMMERCIAL_POP <- sum(COMMERCIAL$total, na.rm = TRUE)
+COMMERCIAL_TRACTS <- nrow(COMMERCIAL)
+```
+
+I defined a primarily commercial area as a tract where commercial floor area is larger than residential floor area. Using that definition, `r comma(COMMERCIAL_POP)` people live in `r COMMERCIAL_TRACTS` commercial tracts, which is `r percent(COMMERCIAL_POP / sum(TRACT_FULL$total, na.rm = TRUE), 0.1)` of the city. This shows that a meaningful minority of New Yorkers live in mixed or commercial-heavy areas, mostly in Manhattan, but since most tracts are mixed-use, this is a simplification.
+
+## Atlas Entry: Chinese Americans
+
+Emma Lazarus's "The New Colossus" promises a welcome to those "yearning to breathe free," and Chinese Americans are one of the clearest examples of what that promise built. Today there are `r comma(US_CHINESE)` Chinese Americans across the country. They arrived as miners, railroad workers and laborers, and over time they built some of the most recognizable neighborhoods in American cities.
+
+Chinese immigrants began arriving in the mid-1800s. San Francisco's Chinatown formed around 1848 during the Gold Rush and is the oldest in North America, and Chinese workers built much of the Central Pacific Railroad in the 1860s. In New York, Manhattan's Chinatown took shape around Mott, Pell and Doyers Streets by the 1870s and 1880s. The Chinese Exclusion Act of 1882 then became the first US law to ban immigration from a specific ethnic group. It was repealed in 1943, but with only 105 visas a year. The Immigration and Nationality Act of 1965 ended national-origin quotas and started a new wave.
+
+```{r}
+#| label: atlas-map-nyc
+P_NYC <- NYC_NTA_POP |>
+  ggplot() +
+  geom_sf_interactive(aes(fill = pct_chinese,
+                          tooltip = paste0(ntaname, "\n", comma(chinese), " Chinese residents (",
+                                           percent(pct_chinese, 0.1), ")"),
+                          data_id = nta2020),
+                      color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "magma", labels = percent, name = "Share Chinese\nAmerican") +
+  labs(title = "Where Chinese New Yorkers Live",
+       subtitle = "Share of residents identifying as Chinese, by neighborhood (hover for details)",
+       caption = "Source: ACS 2020-2024 5-year estimates (B02018); NYC 2020 NTAs") +
+  theme_void(base_size = 13)
+
+girafe(ggobj = P_NYC)
+```
+
+The New York metro holds `r percent(NY_METRO_SHARE, 0.1)` of all Chinese Americans, the largest share anywhere. The map shows three hubs. The top neighborhood is `r NYC_NTA_POP |> sf::st_drop_geometry() |> slice_max(chinese, n = 1) |> pull(ntaname)` with 36,702 Chinese residents (60.1%), and nearby Murray Hill–Broadway Flushing adds 20,285 (37.6%). Flushing grew in the 1970s and 1980s with Taiwanese and then mainland immigrants, and Main Street is now one of the largest Chinatowns in the world. In Brooklyn, Bensonhurst (32,425, 34.3%) is a newer hub, while Sunset Park (Central) (19,842, 44.6%) grew along 8th Avenue from the 1980s with many Fujianese immigrants. Manhattan's Chinatown–Two Bridges still has 21,367 (56.2%), and East Broadway became "Little Fuzhou" in the 1990s.
+
+```{r}
+#| label: atlas-map-us
+options(tigris_use_cache = TRUE)
+
+US_STATES <- tigris::states(cb = TRUE, year = 2024, progress_bar = FALSE) |>
+  filter(!STUSPS %in% c("AK", "HI", "PR", "GU", "VI", "MP", "AS")) |>
+  st_transform(5070)
+
+CBSA_PTS <- tigris::core_based_statistical_areas(cb = TRUE, year = 2024, progress_bar = FALSE) |>
+  select(GEOID, geometry) |>
+  inner_join(CBSA_DATA |> select(GEOID, NAME, total, chinese), by = "GEOID") |>
+  filter(chinese >= 5000, !str_detect(NAME, ", (AK|HI|PR)")) |>
+  st_point_on_surface() |>
+  st_transform(5070) |>
+  mutate(pct_chinese = chinese / total)
+
+ggplot() +
+  geom_sf(data = US_STATES, fill = "grey95", color = "grey70", linewidth = 0.2) +
+  geom_sf(data = CBSA_PTS, aes(size = chinese, color = pct_chinese), alpha = 0.8) +
+  scale_size_area(max_size = 14, labels = comma, name = "Chinese Americans") +
+  scale_color_viridis_c(option = "magma", labels = percent, name = "Share of metro") +
+  labs(title = "Chinese American Communities Across the U.S.",
+       subtitle = "Metro areas with at least 5,000 Chinese American residents",
+       caption = "Source: ACS 2020-2024 5-year estimates (B02018); Census TIGER/Line") +
+  theme_void(base_size = 13)
+```
+
+Across the country, the biggest circles on the map are New York, the Bay Area and Los Angeles. By share, `r TOP_METROS$NAME[1]` leads at `r percent(TOP_METROS$pct_chinese[1], 0.1)`, followed by San Jose (12.7%) and San Francisco (12.5%). In New York, travelers should catch the Lunar New Year parade in Manhattan's Chinatown and visit the Museum of Chinese in America on Centre Street. In Flushing, try the New World Mall food court and walk Main Street, and in Sunset Park, 8th Avenue is full of dim sum spots and bakeries.
+
+## Extra Credit
+
+The Q7 scatter plot and the NYC Atlas map are interactive (built with `ggiraph`), so hovering over a point or neighborhood shows its details.
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+Claude was used to help write the code in this project, but all non-code text was generated without the use of any Generative AI tools. Additionally, Claude was used to debug, interpret and provide additional background information on the topic and to brainstorm ideas and context.
+:::
