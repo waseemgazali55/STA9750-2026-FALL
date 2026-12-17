@@ -1,0 +1,399 @@
+---
+title: "Do Selective Colleges Move More Low-Income Students Up?"
+subtitle: "STA 9750 Final Individual Report: Specific Question 1 (Selectivity)"
+author: "Waseem Gazali"
+date: "December 17, 2026"
+format:
+  html:
+    toc: true
+    code-fold: true
+    code-summary: "Code"
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Our group project asks one overarching question: **which colleges actually help low-income students move up the income ladder today, and is it worth it once you factor in cost and debt?** We broke this into six specific questions that follow a low-income student through college, from getting in, to paying, borrowing, graduating, and finally earning. The full set of answers comes together in our group summary report ([link](summary_report.html)).
+
+This report covers the first step, getting in. My specific question is:
+
+> **Do harder-to-get-into colleges actually move more low-income students up the income ladder, or do less selective schools do just as well?**
+
+This question matters because selectivity is one of the main ways people judge a college. Rankings reward schools with low admission rates, and low-income students are often told that getting into a selective school is their best way up. If that is not true, a lot of attention is going to the wrong place.
+
+The short answer is that **less selective colleges do just as well**. Elite colleges do the best job with each low-income student they admit, but they admit so few of them that their overall mobility rate ends up the same as nonselective four-year colleges, at about 1.9%.
+
+## Prior Work
+
+This analysis builds on the *Mobility Report Cards* study by Chetty, Friedman, Saez, Turner, and Yagan (2017). They used federal tax records for over 30 million students to measure each college's **mobility rate**, which is the share of a college's students who grew up in the bottom 20% of family income and made it to the top 20% as adults. They showed that the mobility rate is made of two parts. **Access** is the share of a college's students who come from the bottom 20%, and **success** is the share of those low-income students who reach the top 20%. Multiplying the two gives the mobility rate.
+
+Chetty and his co-authors found that the colleges with the highest mobility rates were not the Ivy League schools but mid-tier public colleges like CUNY and Cal State. Our own school, Baruch, was near the top of the list. Third Way's *Economic Mobility Index* (2022–2023) uses current College Scorecard data and also finds that broad-access public colleges rank well, but it does not look at selectivity directly.
+
+What this report adds is a direct comparison of mobility across every selectivity level, plus a check of whether today's admission rates tell the same story as Chetty's older data. That second part matters because our overarching question asks about colleges *today*.
+
+## Data Acquisition and Preparation
+
+We use two public data sources. Opportunity Insights publishes the Mobility Report Card data, and we use Table 1, which has each college's access, success, and mobility rate, and Table 10, which has college characteristics including Chetty's selectivity tiers. The U.S. Department of Education's College Scorecard gives us each college's current admission rate, whether it is open-admission, and its share of students on Pell Grants. The code below downloads each file if it is not already saved, so the report can be run from scratch.
+
+```{r}
+#| label: setup
+# Install any missing packages, then load them
+packages <- c("dplyr", "readr", "tidyr", "ggplot2", "scales", "knitr", "kableExtra")
+missing <- packages[!packages %in% rownames(installed.packages())]
+if (length(missing) > 0) install.packages(missing)
+
+library(dplyr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+library(scales)
+library(knitr)
+library(kableExtra)
+
+set.seed(9750)  # makes the bootstrap results the same every time
+options(timeout = max(600, getOption("timeout")))  # the Scorecard file is large
+
+if (!dir.exists("data")) dir.create("data")
+
+# Download a file only if it is not saved yet
+download_if_missing <- function(url, dest) {
+  if (!file.exists(dest)) download.file(url, dest, mode = "wb")
+  invisible(dest)
+}
+```
+
+```{r}
+#| label: download
+# Opportunity Insights: Mobility Report Card tables 1 and 10
+mrc_site <- "https://opportunityinsights.org/wp-content/uploads/"
+download_if_missing(paste0(mrc_site, "2018/03/mrc_table1.csv"),  "data/mrc_table1.csv")
+download_if_missing(paste0(mrc_site, "2018/04/mrc_table10.csv"), "data/mrc_table10.csv")
+
+# College Scorecard: most recent institution-level file (zipped)
+# The file name changes with each release, so we try the newest one first
+scorecard_csv <- "data/Most-Recent-Cohorts-Institution.csv"
+scorecard_zip <- "data/Most-Recent-Cohorts-Institution.zip"
+scorecard_urls <- paste0(
+  "https://ed-public-download.scorecard.network/downloads/",
+  c("Most-Recent-Cohorts-Institution_06102026.zip",
+    "Most-Recent-Cohorts-Institution_05192025.zip")
+)
+if (!file.exists(scorecard_csv)) {
+  for (u in scorecard_urls) {
+    ok <- tryCatch({ download.file(u, scorecard_zip, mode = "wb"); TRUE },
+                   error = function(e) FALSE)
+    if (ok) break
+  }
+  unzip(scorecard_zip, exdir = "data")
+}
+```
+
+```{r}
+#| label: read
+mrc1  <- read_csv("data/mrc_table1.csv",  show_col_types = FALSE)
+mrc10 <- read_csv("data/mrc_table10.csv", show_col_types = FALSE)
+
+# Scorecard marks missing values as "NULL" and privacy-hidden values as "PS"
+scorecard <- read_csv(
+  scorecard_csv,
+  na = c("", "NA", "NULL", "PS", "PrivacySuppressed"),
+  col_select = c(UNITID, OPEID, OPEID6, INSTNM, ADM_RATE, OPENADMP, PCTPELL),
+  col_types = cols(OPEID = col_character(), OPEID6 = col_character(),
+                   .default = col_guess()),
+  show_col_types = FALSE
+)
+```
+
+### Removing rows that are not colleges
+
+Chetty's Table 1 has 2,202 rows, but three of them are not actual colleges. They are groups Chetty made so every student in the data has a row, and they cover students who never went to college, students who started late, and colleges too small to report on their own. Table 1 below shows these rows. They have huge student counts, so leaving them in would throw off any average or ranking. They all have negative IDs, which makes them easy to drop.
+
+```{r}
+#| label: pseudo-rows
+mrc1 |>
+  filter(super_opeid < 0) |>
+  select(super_opeid, name, count) |>
+  kable(col.names = c("ID", "Row name", "Students per cohort"),
+        format.args = list(big.mark = ","), digits = 0,
+        caption = "Table 1: Rows removed because they are not colleges") |>
+  kable_styling(full_width = FALSE)
+```
+
+### Grouping colleges by selectivity
+
+Chetty sorts colleges into 14 tiers based on Barron's selectivity ratings. Some of these tiers are very small, so we combine them into five groups. "Elite" includes the Ivy Plus schools and Chetty's other elite schools. "Nonselective" includes nonselective four-year colleges and four-year for-profits, since none of those select on admissions. "Two-year" covers community colleges and shorter programs.
+
+```{r}
+#| label: tiers
+tier_map <- c(
+  "Ivy Plus"                                      = "Elite",
+  "Other elite schools (public and private)"      = "Elite",
+  "Highly selective public"                       = "Highly selective",
+  "Highly selective private"                      = "Highly selective",
+  "Selective public"                              = "Selective",
+  "Selective private"                             = "Selective",
+  "Nonselective four-year public"                 = "Nonselective",
+  "Nonselective four-year private not-for-profit" = "Nonselective",
+  "Four-year for-profit"                          = "Nonselective",
+  "Two-year (public and private not-for-profit)"  = "Two-year",
+  "Two-year for-profit"                           = "Two-year",
+  "Less than two-year schools of any type"        = "Two-year"
+)
+tier_levels <- c("Elite", "Highly selective", "Selective", "Nonselective", "Two-year")
+
+colleges <- mrc1 |>
+  filter(super_opeid > 0) |>                       # drop the 3 non-college rows
+  left_join(select(mrc10, super_opeid, tier_name), by = "super_opeid") |>
+  mutate(
+    tier     = factor(tier_map[tier_name], levels = tier_levels),
+    four_yr  = tier != "Two-year",
+    access   = par_q1,          # % of students from the bottom 20%
+    success  = kq5_cond_parq1,  # % of those students who reach the top 20%
+    mobility = mr_kq5_pq1       # access x success
+  )
+```
+
+This leaves `r comma(nrow(colleges))` colleges for the main analysis.
+
+### Linking to College Scorecard
+
+To get current admission rates, we match Chetty's colleges to College Scorecard. Chetty's ID (`super_opeid`) usually lines up with Scorecard's six-digit OPEID. One thing to flag is that Scorecard lists every branch campus as its own row, and branch campuses share the same six-digit ID as their main campus. When our team first merged the data, we got a "linkage rate" of 109%, which happened because some colleges matched more than once. To fix this, we keep one row per college and use the main campus.
+
+```{r}
+#| label: link
+scorecard_main <- scorecard |>
+  mutate(OPEID6 = as.numeric(OPEID6),
+         # main campuses have an 8-digit OPEID ending in "00"
+         main_campus = substr(formatC(as.numeric(OPEID), width = 8,
+                                      flag = "0", format = "d"), 7, 8) == "00") |>
+  arrange(desc(main_campus)) |>
+  distinct(OPEID6, .keep_all = TRUE)
+
+linked <- colleges |>
+  inner_join(scorecard_main, by = c("super_opeid" = "OPEID6"))
+
+tibble(
+  Step = c("Chetty Table 1 rows", "Actual colleges",
+           "Matched to Scorecard", "Matched, with an admission rate"),
+  Colleges = c(nrow(mrc1), nrow(colleges), nrow(linked), sum(!is.na(linked$ADM_RATE)))
+) |>
+  kable(format.args = list(big.mark = ","),
+        caption = "Table 2: From Chetty's list to our sample") |>
+  kable_styling(full_width = FALSE)
+```
+
+Table 2 shows that `r percent(nrow(linked) / nrow(colleges), 0.1)` of Chetty's colleges match a current Scorecard record. Most of the colleges that do not match have closed, like ITT Technical Institute, or merged with another school. This means the Scorecard part of the analysis only covers colleges that still exist. Since the main comparison uses Chetty's data directly, all `r comma(nrow(colleges))` colleges stay in it, and Scorecard is only used for the admission rate and Pell checks.
+
+### Missing admission rates
+
+```{r}
+#| label: missing
+linked |>
+  group_by(tier) |>
+  summarise(Colleges = n(),
+            `Missing admission rate` = percent(mean(is.na(ADM_RATE)), 1),
+            `Open admission` = percent(mean(OPENADMP == 1, na.rm = TRUE), 1)) |>
+  rename(Tier = tier) |>
+  kable(caption = "Table 3: Missing admission rates by tier") |>
+  kable_styling(full_width = FALSE)
+```
+
+Table 3 shows that admission rates are missing almost entirely for two-year colleges and about half of nonselective colleges. The missing rates line up with the open-admission rates, which means these schools are not missing data by mistake. They accept everyone, so they do not have an admission rate to report. This is not random, since the schools without an admission rate are the least selective ones. If we dropped them, we would lose most of the bottom of the selectivity scale. That is why our main comparison uses Chetty's tiers, which cover every college, and we only use admission rates as a second check on four-year colleges.
+
+## Exploratory Analysis
+
+Since the mobility rate is access times success, we can plot every college using those two numbers. Colleges with the same mobility rate fall along the same curved line. Figure 1 shows each college, colored by its selectivity group, with dashed lines marking mobility rates of 1%, 2%, and 5%.
+
+```{r}
+#| label: fig-scatter
+#| fig-cap: "Figure 1: Each dot is a college. Further right means more low-income students, and higher up means more of them reach the top 20%. Dashed lines connect colleges with the same mobility rate."
+#| fig-width: 9
+#| fig-height: 6
+tier_colors <- c("Elite" = "#1f3a5f", "Highly selective" = "#3f6e9e",
+                 "Selective" = "#7fa7cf", "Nonselective" = "#d08c3f",
+                 "Two-year" = "#b9b9b9")
+
+# curves where access x success equals 1%, 2%, and 5% mobility
+mobility_lines <- expand_grid(mr = c(1, 2, 5),
+                              access = seq(0.5, 70, length.out = 400)) |>
+  mutate(success = 100 * mr / access) |>
+  filter(success <= 100)
+
+# log scales can't show zeros, so a few tiny colleges with 0% success are left off
+ggplot(filter(colleges, access > 0, success > 0), aes(access, success)) +
+  geom_line(data = mobility_lines, aes(group = mr), linetype = "dashed",
+            color = "grey55") +
+  geom_point(aes(color = tier), alpha = 0.55, size = 1.6) +
+  annotate("text", x = 60, y = 100 * c(1, 2, 5) / 60 + 1.5,
+           label = c("1% mobility", "2%", "5%"), color = "grey40", size = 3.2) +
+  scale_x_log10(labels = label_number(suffix = "%")) +
+  scale_y_log10(labels = label_number(suffix = "%")) +
+  scale_color_manual(values = tier_colors) +
+  labs(x = "Access: share of students from the bottom 20% (log scale)",
+       y = "Success: share who reach the top 20% (log scale)",
+       color = "Selectivity",
+       title = "Elite colleges have high success but low access",
+       subtitle = "Elite and nonselective colleges land on the same mobility lines",
+       caption = "Source: Chetty et al. (2017), Mobility Report Cards") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom", plot.title.position = "plot")
+```
+
+Figure 1 shows a clear pattern. Elite colleges sit in the upper left, with very high success and very low access. Nonselective and two-year colleges are spread across the lower right, with lower success but much higher access. Both groups sit across the same dashed lines, which means they end up with similar mobility rates. This shows that being more selective does not move a college to a higher mobility line. It just trades access for success along the same line.
+
+## Analysis
+
+### Comparing selectivity groups
+
+Next, we compare the average access, success, and mobility rate for each group. To show how certain each average is, we use a bootstrap. We resample the colleges in each group 2,000 times and look at the middle 95% of the averages we get.
+
+```{r}
+#| label: tier-table
+# 95% bootstrap confidence interval for a mean
+boot_ci <- function(x, B = 2000) {
+  means <- replicate(B, mean(sample(x, replace = TRUE)))
+  quantile(means, c(0.025, 0.975))
+}
+
+tier_summary <- colleges |>
+  group_by(tier) |>
+  summarise(n       = n(),
+            ci_low  = boot_ci(mobility)[1],
+            ci_high = boot_ci(mobility)[2],
+            access  = mean(access),
+            success = mean(success),
+            mobility = mean(mobility),
+            .groups = "drop")
+
+tier_summary |>
+  transmute(Tier = tier, Colleges = n,
+            Access = sprintf("%.1f%%", access),
+            Success = sprintf("%.1f%%", success),
+            `Mobility rate` = sprintf("%.2f%%", mobility),
+            `95% CI` = sprintf("%.2f%% to %.2f%%", ci_low, ci_high)) |>
+  kable(caption = "Table 4: Access, success, and mobility by selectivity group",
+        align = "lrrrrr") |>
+  kable_styling(full_width = FALSE)
+```
+
+```{r}
+#| label: fig-bars
+#| fig-cap: "Figure 2: Averages by selectivity group with 95% bootstrap confidence intervals. Grey bars are two-year colleges."
+#| fig-width: 10
+#| fig-height: 4.5
+bars <- colleges |>
+  pivot_longer(c(access, success, mobility), names_to = "measure") |>
+  group_by(measure, tier) |>
+  summarise(mean = mean(value), lo = boot_ci(value)[1], hi = boot_ci(value)[2],
+            .groups = "drop") |>
+  mutate(measure = factor(measure, levels = c("access", "success", "mobility"),
+                          labels = c("Access (% from bottom 20%)",
+                                     "Success (% reaching top 20%)",
+                                     "Mobility rate (access x success)")))
+
+ggplot(bars, aes(tier, mean, fill = tier == "Two-year")) +
+  geom_col(width = 0.75) +
+  geom_errorbar(aes(ymin = lo, ymax = hi), width = 0.25, color = "grey25") +
+  geom_text(aes(y = hi, label = sprintf("%.1f%%", mean)), vjust = -0.5, size = 3.3) +
+  facet_wrap(~measure, scales = "free_y") +
+  scale_fill_manual(values = c(`FALSE` = "#1f3a5f", `TRUE` = "#9fb3c8"), guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = NULL, y = NULL, caption = "Source: Chetty et al. (2017), Mobility Report Cards") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1),
+        axis.text.y = element_blank(), panel.grid = element_blank(),
+        strip.text = element_text(face = "bold", hjust = 0))
+```
+
+Table 4 and Figure 2 show the main result. Access drops as colleges get more selective, from about 15% of students at nonselective colleges to under 4% at elite colleges. Success goes the opposite way, from about 15% at nonselective colleges to about half at elite colleges. When the two are multiplied together, all four types of four-year colleges end up with a mobility rate of about 1.9%, and their confidence intervals overlap almost completely. Only two-year colleges are a little lower, at about 1.7%.
+
+This means elite colleges are about three times better at moving each low-income student into the top 20%, but they enroll about four times fewer low-income students in the first place. The two effects cancel out.
+
+### Testing the difference
+
+To check that the gap between groups is not just noise, we use a Kruskal-Wallis test. This test compares the groups without assuming the data is normally distributed, which matters here because a few colleges have very high mobility rates that would pull an average-based test around.
+
+```{r}
+#| label: test
+kw_4yr <- kruskal.test(mobility ~ tier, data = droplevels(filter(colleges, four_yr)))
+kw_all <- kruskal.test(mobility ~ tier, data = colleges)
+
+tibble(Comparison = c("Four-year groups only", "All groups, including two-year"),
+       `Test statistic` = sprintf("%.2f", c(kw_4yr$statistic, kw_all$statistic)),
+       `p-value` = sprintf("%.3f", c(kw_4yr$p.value, kw_all$p.value))) |>
+  kable(caption = "Table 5: Kruskal-Wallis test of mobility rate across groups") |>
+  kable_styling(full_width = FALSE)
+```
+
+Table 5 shows that among four-year colleges there is no significant difference in mobility rate between selectivity groups (p = `r round(kw_4yr$p.value, 2)`). The difference only becomes significant when two-year colleges are added, and that comes from two-year colleges being lower, not from elite colleges being higher.
+
+### Checking with current admission rates
+
+Chetty's selectivity tiers are based on ratings from around 2009, so we also check the result using each four-year college's current admission rate from College Scorecard. We use a Spearman rank correlation, which measures whether colleges with lower admission rates tend to rank higher or lower on each measure.
+
+```{r}
+#| label: adm-check
+adm <- linked |> filter(four_yr, !is.na(ADM_RATE))
+
+spearman <- function(var) {
+  test <- cor.test(adm$ADM_RATE, adm[[var]], method = "spearman", exact = FALSE)
+  c(rho = unname(test$estimate), p = test$p.value)
+}
+adm_results <- sapply(c("access", "success", "mobility"), spearman)
+
+tibble(Measure = c("Access", "Success", "Mobility rate"),
+       `Correlation with admission rate` = sprintf("%.2f", adm_results["rho", ]),
+       `p-value` = format.pval(adm_results["p", ], digits = 2)) |>
+  kable(caption = sprintf("Table 6: Current admission rate vs. Chetty's measures (%s four-year colleges)",
+                          comma(nrow(adm)))) |>
+  kable_styling(full_width = FALSE)
+```
+
+Table 6 shows the same trade-off with today's admission rates. Colleges that accept more of their applicants enroll more low-income students (positive correlation with access), but fewer of those students reach the top 20% (negative correlation with success). The correlation with mobility rate is close to zero (`r sprintf("%.2f", adm_results["rho", "mobility"])`) and not significant. This shows that the result holds whether we measure selectivity with Chetty's tiers or with current admission rates.
+
+### Is the access gap still there today?
+
+Chetty's access numbers come from students who started college around 2000. If elite colleges have opened up to many more low-income students since then, our result could be out of date. Scorecard's current Pell Grant share is a rough measure of access today, so we compare the two.
+
+```{r}
+#| label: pell
+linked |>
+  filter(!is.na(PCTPELL)) |>
+  group_by(tier) |>
+  summarise(Colleges = n(),
+            `Chetty access (around 2000)` = sprintf("%.1f%%", median(access)),
+            `Current Pell share` = percent(median(PCTPELL), 1)) |>
+  rename(Tier = tier) |>
+  kable(caption = "Table 7: Median access then and now") |>
+  kable_styling(full_width = FALSE)
+```
+
+Table 7 shows that among four-year colleges the order is the same as it was. Elite colleges still have the smallest share of low-income students, and nonselective colleges still have the largest. The Pell numbers are higher overall because Pell covers a broader group than Chetty's bottom 20%, but the gap between elite and nonselective colleges is still there. Two-year colleges are the one exception, with a lower Pell share than expected, which may be because many part-time community college students do not apply for federal aid. Overall, the access side of the trade-off does not seem to have closed.
+
+## Findings
+
+The answer to my specific question is that **harder-to-get-into colleges do not move more low-income students up the income ladder**. All four types of four-year colleges have a mobility rate of about 1.9%, and the difference between them is not significant. The reason is a trade-off between access and success, and current College Scorecard data tells the same story, so the result is not just a product of old data.
+
+This does not mean elite colleges are bad for low-income students. A low-income student who gets into an elite college has the best odds of anyone of reaching the top 20%. The issue is scale. Elite colleges serve so few low-income students that they make up only a small part of overall mobility.
+
+## Connection to the Overarching Question
+
+For our overarching question, this result is the starting point. If selectivity is not what makes a college good at moving low-income students up, then the answer has to come from somewhere else, which is what the rest of our specific questions look at. My teammates found that high-mobility colleges cost low-income families about the same as low-mobility colleges after aid, that they lead to higher earnings ten years after starting, and that many of them have been enrolling a smaller share of low-income students over time. Put together with this report, the picture is that the colleges doing the most for low-income students are broad-access schools like CUNY, not elite ones, and their value comes from serving a lot of low-income students well, not from being hard to get into.
+
+## Limitations
+
+There are a few things to keep in mind. The biggest is timing. Chetty's mobility data follows students born in 1980–1982, while the admission rates and Pell shares are current, so if colleges have changed how they support low-income students, today's mobility rates could be different. The two sources also define low-income differently. Chetty uses the bottom 20% of family income and Scorecard uses Pell Grants, which is why we compare patterns instead of exact numbers. About 11% of Chetty's colleges could not be matched to Scorecard, mostly because they closed or merged, so the admission rate check only covers colleges that still exist. The elite group is also small, with only `r tier_summary$n[tier_summary$tier == "Elite"]` colleges, so its average is less certain, which shows in its wider confidence interval. Finally, this analysis compares colleges and does not show cause and effect, so it does not tell us what would happen to one specific student who picked a less selective school.
+
+## AI Usage Statement
+
+I used Claude (Anthropic) as an assistant while preparing this report. It helped draft and debug the R code and edit the writing for clarity. I chose the question and approach, reviewed the code and results, and am responsible for the analysis and conclusions.
+
+## References
+
+Chetty, R., Friedman, J. N., Saez, E., Turner, N., & Yagan, D. (2017). *Mobility Report Cards: The Role of Colleges in Intergenerational Mobility*. NBER Working Paper 23618. Data from <https://opportunityinsights.org/data/>
+
+Third Way. (2023). *2023 Economic Mobility Index*. <https://www.thirdway.org/report/2023-economic-mobility-index>
+
+U.S. Department of Education. *College Scorecard, Most Recent Institution-Level Data*. <https://collegescorecard.ed.gov/data/>

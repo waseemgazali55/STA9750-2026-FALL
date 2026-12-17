@@ -21,3 +21,5 @@ data/**
 **/*bspf
 /.quarto/
 **/*.quarto_ipynb
+
+data/
