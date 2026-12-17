@@ -15,7 +15,7 @@ execute:
 
 ## Introduction
 
-Our group project asks one overarching question: **which colleges actually help low-income students move up the income ladder today, and is it worth it once you factor in cost and debt?** We broke this into six specific questions that follow a low-income student through college, from getting in, to paying, borrowing, graduating, and finally earning. The full set of answers comes together in our group summary report ([link](summary_report.html)).
+Our group project asks one overarching question: **which colleges actually help low-income students move up the income ladder today, and is it worth it once you factor in cost and debt?** We broke this into six specific questions that follow a low-income student through college, from getting in, to paying, borrowing, graduating, and finally earning. The full set of answers comes together in our group summary report ([link](https://huiooe.github.io/STA9750-2026-FALL/summary_report.html)).
 
 This report covers the first step, getting in. My specific question is:
 
